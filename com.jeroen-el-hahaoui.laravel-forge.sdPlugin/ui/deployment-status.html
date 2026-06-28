@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Deployment Status Settings</title>
+    <meta charset="utf-8" />
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            background: #1e1e1e;
+            color: #d4d4d4;
+            font-family: system-ui, -apple-system, sans-serif;
+            font-size: 12px;
+            padding: 8px;
+        }
+        .row {
+            display: flex;
+            align-items: center;
+            margin-bottom: 8px;
+        }
+        label {
+            width: 80px;
+            min-width: 80px;
+            color: #9a9a9a;
+            padding-right: 8px;
+            text-align: right;
+            font-size: 11px;
+        }
+        input, select {
+            flex: 1;
+            background: #3d3d3d;
+            color: #d4d4d4;
+            border: 1px solid #555;
+            border-radius: 4px;
+            padding: 4px 8px;
+            font-size: 12px;
+            outline: none;
+        }
+        input:focus, select:focus { border-color: #0078d4; }
+        select option { background: #3d3d3d; }
+        hr {
+            border: none;
+            border-top: 1px solid #333;
+            margin: 8px 0;
+        }
+        .status {
+            margin-top: 4px;
+            padding: 2px 0 2px 88px;
+            font-size: 11px;
+            color: #9a9a9a;
+            min-height: 16px;
+        }
+        .status.error { color: #f48771; }
+        .status.ok    { color: #89d185; }
+    </style>
+</head>
+<body>
+
+    <!-- Global settings (shared across all buttons) -->
+    <div class="row">
+        <label for="api-token">API Token</label>
+        <input type="password" id="api-token" placeholder="forge-api-token" autocomplete="off" />
+    </div>
+    <div class="row">
+        <label for="org-select">Org</label>
+        <select id="org-select">
+            <option value="">Enter API token first...</option>
+        </select>
+    </div>
+
+    <hr />
+
+    <!-- Per-button settings -->
+    <div class="row">
+        <label for="site-select">Site</label>
+        <select id="site-select">
+            <option value="">Select an org first...</option>
+        </select>
+    </div>
+    <div class="row">
+        <label for="project-input">Project</label>
+        <input type="text" id="project-input" placeholder="e.g. Scorerail" />
+    </div>
+    <div class="row">
+        <label for="label-input">Label</label>
+        <input type="text" id="label-input" placeholder="e.g. App" />
+    </div>
+    <div class="row">
+        <label for="short-press-select">Short press</label>
+        <select id="short-press-select">
+            <option value="open-forge">Open Forge config</option>
+            <option value="open-site">Open site in browser</option>
+            <option value="deploy">Deploy</option>
+            <option value="refresh">Refresh status</option>
+        </select>
+    </div>
+    <div class="row">
+        <label for="long-press-select">Long press</label>
+        <select id="long-press-select">
+            <option value="refresh">Refresh status</option>
+            <option value="open-forge">Open Forge config</option>
+            <option value="open-site">Open site in browser</option>
+            <option value="deploy">Deploy</option>
+        </select>
+    </div>
+
+    <div id="status-msg" class="status"></div>
+
+    <script>
+        const FORGE_API = "https://forge.laravel.com/api";
+
+        const apiTokenInput    = document.getElementById("api-token");
+        const orgSelect        = document.getElementById("org-select");
+        const siteSelect       = document.getElementById("site-select");
+        const projectInput     = document.getElementById("project-input");
+        const labelInput       = document.getElementById("label-input");
+        const shortPressSelect = document.getElementById("short-press-select");
+        const longPressSelect  = document.getElementById("long-press-select");
+        const statusEl         = document.getElementById("status-msg");
+
+        let ws             = null;
+        let uuid           = null;
+        let settings       = {};
+        let globalSettings = {};
+        let tokenDebounce  = null;
+
+        // ── WebSocket ────────────────────────────────────────────────────────
+
+        function connectElgatoStreamDeckSocket(port, inUUID, inRegisterEvent) {
+            uuid = inUUID;
+            ws = new WebSocket("ws://127.0.0.1:" + port);
+
+            ws.onopen = () => {
+                ws.send(JSON.stringify({ event: inRegisterEvent, uuid }));
+                ws.send(JSON.stringify({ event: "getSettings",       context: uuid }));
+                ws.send(JSON.stringify({ event: "getGlobalSettings", context: uuid }));
+            };
+
+            ws.onmessage = (evt) => {
+                const msg = JSON.parse(evt.data);
+                if (msg.event === "didReceiveSettings")       onSettings(msg.payload.settings || {});
+                else if (msg.event === "didReceiveGlobalSettings") onGlobalSettings(msg.payload.settings || {});
+            };
+        }
+
+        function save(patch) {
+            settings = { ...settings, ...patch };
+            ws?.send(JSON.stringify({ event: "setSettings", context: uuid, payload: settings }));
+        }
+
+        function saveGlobal(patch) {
+            globalSettings = { ...globalSettings, ...patch };
+            ws?.send(JSON.stringify({ event: "setGlobalSettings", context: uuid, payload: globalSettings }));
+        }
+
+        function setStatus(msg, type) {
+            statusEl.textContent = msg;
+            statusEl.className = "status" + (type ? " " + type : "");
+        }
+
+        /** Replace a select's contents with a single, non-selectable placeholder. */
+        function resetSelect(select, text) {
+            select.innerHTML = `<option value="">${text}</option>`;
+        }
+
+        // ── Settings handlers ────────────────────────────────────────────────
+
+        function onGlobalSettings(incoming) {
+            const tokenChanged = incoming.apiToken !== globalSettings.apiToken;
+            globalSettings = incoming;
+
+            if (incoming.apiToken) apiTokenInput.value = incoming.apiToken;
+
+            if (tokenChanged && incoming.apiToken) {
+                resetSelect(orgSelect, "Loading...");
+                resetSelect(siteSelect, "Select an org first...");
+                loadOrgs(incoming.apiToken, incoming.orgSlug);
+            } else if (incoming.orgSlug && orgSelect.options.length <= 1) {
+                // Token unchanged but orgs not loaded yet (e.g. PI reopened)
+                loadOrgs(incoming.apiToken, incoming.orgSlug);
+            }
+        }
+
+        function onSettings(incoming) {
+            settings = incoming;
+
+            if (incoming.project)    projectInput.value     = incoming.project;
+            if (incoming.label)      labelInput.value       = incoming.label;
+            if (incoming.shortPress) shortPressSelect.value = incoming.shortPress;
+            if (incoming.longPress)  longPressSelect.value  = incoming.longPress;
+
+            // Site dropdown restored after org loads (see loadOrgs / loadSites)
+        }
+
+        // ── API token input ──────────────────────────────────────────────────
+
+        apiTokenInput.addEventListener("input", () => {
+            clearTimeout(tokenDebounce);
+            tokenDebounce = setTimeout(() => {
+                const token = apiTokenInput.value.trim();
+                saveGlobal({ apiToken: token });
+                resetSelect(orgSelect, "Loading...");
+                resetSelect(siteSelect, "Select an org first...");
+                if (token) loadOrgs(token, null);
+            }, 1000);
+        });
+
+        // ── Org select ───────────────────────────────────────────────────────
+
+        orgSelect.addEventListener("change", () => {
+            const orgSlug = orgSelect.value;
+            saveGlobal({ orgSlug });
+            resetSelect(siteSelect, "Loading...");
+            if (orgSlug) loadSites(globalSettings.apiToken, orgSlug, null);
+        });
+
+        // ── Site select ──────────────────────────────────────────────────────
+
+        siteSelect.addEventListener("change", () => {
+            const opt = siteSelect.selectedOptions[0];
+            if (!opt?.value) return;
+            save({
+                siteId:   opt.value,
+                siteName: opt.dataset.siteName ?? opt.text,
+                serverId: opt.dataset.serverId,
+            });
+        });
+
+        // ── Per-button fields ────────────────────────────────────────────────
+
+        projectInput.addEventListener("input",      () => save({ project:    projectInput.value.trim() }));
+        labelInput.addEventListener("input",        () => save({ label:      labelInput.value.trim()   }));
+        shortPressSelect.addEventListener("change", () => save({ shortPress: shortPressSelect.value    }));
+        longPressSelect.addEventListener("change",  () => save({ longPress:  longPressSelect.value     }));
+
+        // ── Loaders ──────────────────────────────────────────────────────────
+
+        async function loadOrgs(token, selectedOrgSlug) {
+            setStatus("Loading organizations...");
+            try {
+                const res = await fetch(`${FORGE_API}/orgs`, {
+                    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+                });
+                if (!res.ok) {
+                    resetSelect(orgSelect, "Invalid token");
+                    setStatus("Authentication failed.", "error");
+                    return;
+                }
+                const { data } = await res.json();
+                resetSelect(orgSelect, "Select an organization...");
+                for (const o of data) {
+                    const slug = o.attributes.slug;
+                    const opt  = new Option(o.attributes.name, slug, false, slug === selectedOrgSlug);
+                    orgSelect.add(opt);
+                }
+                setStatus(`${data.length} org(s) loaded.`, "ok");
+
+                if (selectedOrgSlug) {
+                    orgSelect.value = selectedOrgSlug;
+                    await loadSites(token, selectedOrgSlug, settings.siteId);
+                }
+            } catch {
+                resetSelect(orgSelect, "Network error");
+                setStatus("Network error.", "error");
+            }
+        }
+
+        async function loadSites(token, orgSlug, selectedSiteId) {
+            resetSelect(siteSelect, "Loading...");
+            try {
+                const res = await fetch(`${FORGE_API}/orgs/${orgSlug}/sites?include=server&page[size]=100`, {
+                    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+                });
+                if (!res.ok) {
+                    resetSelect(siteSelect, "Error loading sites");
+                    setStatus("Failed to load sites.", "error");
+                    return;
+                }
+                const json = await res.json();
+                const sites    = json.data     ?? [];
+                const included = json.included ?? [];
+
+                // Build a map from server JSON:API id → server id used in API paths
+                const serverIdMap = {};
+                for (const inc of included) {
+                    if (inc.type === "servers") {
+                        serverIdMap[inc.id] = inc.attributes?.id ?? inc.id;
+                    }
+                }
+
+                resetSelect(siteSelect, "Select a site...");
+                for (const s of sites) {
+                    const siteId    = s.id;                                     // top-level JSON:API id
+                    const siteName  = s.attributes?.name ?? s.attributes?.url ?? s.id;
+                    const serverRef = s.relationships?.server?.data?.id;
+                    const serverId  = serverRef ? (serverIdMap[serverRef] ?? serverRef) : undefined;
+
+                    const opt = new Option(siteName, siteId, false, siteId === String(selectedSiteId));
+                    opt.dataset.serverId = serverId ?? "";
+                    opt.dataset.siteName = siteName;
+                    siteSelect.add(opt);
+                }
+                setStatus(`${sites.length} site(s) loaded.`, "ok");
+
+                if (selectedSiteId) siteSelect.value = String(selectedSiteId);
+            } catch {
+                resetSelect(siteSelect, "Network error");
+                setStatus("Network error loading sites.", "error");
+            }
+        }
+    </script>
+</body>
+</html>
